@@ -10,6 +10,8 @@
 //    {"op":"post","p":"/ev","d":{...}}         evento novo (o servidor dá a chave)
 //    {"op":"del","p":"/players/<uid>"}         apaga o meu jogador
 //    {"op":"ping","t":123}                     -> {"e":"pong","t":123,"s":<hora do servidor>}
+//    {"op":"hi","uid":"<id>"}                   ligação só para ser contado como "online" (menu Online do jogo)
+//    {"op":"count"}                              -> {"e":"count","n":<jogadores online>}   (também enviado sozinho quando muda)
 //  servidor -> cliente
 //    {"e":"put","p":"/","d":{estado completo},"snap":1}   ao entrar (e ao voltar a ligar)
 //    {"e":"put","p":"/p/<uid>","d":{...}}                  alterações dos OUTROS jogadores
@@ -30,11 +32,27 @@ const MAX_EV = 400;               // eventos guardados por sala
 
 const rooms = new Map();          // mid -> { state, clients:Set<ws>, evN, created, emptySince }
 let totalMsgs = 0;
+let countTimer = null;
+
+// jogadores ONLINE = ids diferentes ligados agora (menu Online ou dentro de uma partida)
+function onlineCount() {
+  const ids = new Set();
+  for (const c of wss.clients) if (c.uid && c.readyState === 1) ids.add(c.uid);
+  return ids.size;
+}
+function scheduleCount() {            // avisa quem está no menu Online (agrupa várias mudanças seguidas)
+  if (countTimer) return;
+  countTimer = setTimeout(() => {
+    countTimer = null;
+    const txt = '{"e":"count","n":' + onlineCount() + '}';
+    for (const c of wss.clients) if (c.lobby && c.readyState === 1) c.send(txt);
+  }, 250);
+}
 
 const server = http.createServer((req, res) => {
   if (req.url === '/saude' || req.url === '/') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: true, salas: rooms.size, ligacoes: wss.clients.size, mensagens: totalMsgs, hora: Date.now() }));
+    res.end(JSON.stringify({ ok: true, online: onlineCount(), salas: rooms.size, ligacoes: wss.clients.size, mensagens: totalMsgs, hora: Date.now() }));
   } else { res.writeHead(404); res.end('nao'); }
 });
 
@@ -52,14 +70,15 @@ function broadcast(room, from, obj) {
 
 wss.on('connection', (ws, req) => {
   ws._socket && ws._socket.setNoDelay(true);        // sem espera de Nagle: cada posição sai logo
-  ws.alive = true; ws.last = Date.now(); ws.room = null; ws.uid = null; ws.name = '?';
+  ws.alive = true; ws.last = Date.now(); ws.room = null; ws.uid = null; ws.name = '?'; ws.lobby = false;
   ws.tokens = MAX_RATE; ws.tokT = Date.now();
-  const joinTimer = setTimeout(() => { if (!ws.room) ws.terminate(); }, 6000);
+  const joinTimer = setTimeout(() => { if (!ws.room && !ws.lobby) ws.terminate(); }, 6000);
 
   ws.on('pong', () => { ws.alive = true; });
   ws.on('error', () => {});
   ws.on('close', () => {
     clearTimeout(joinTimer);
+    scheduleCount();
     const r = ws.room; if (!r) return;
     r.clients.delete(ws);
     if (r.clients.size === 0) r.emptySince = Date.now();
@@ -75,6 +94,17 @@ wss.on('connection', (ws, req) => {
 
     if (m.op === 'ping') { ws.send('{"e":"pong","t":' + (Number(m.t) || 0) + ',"s":' + Date.now() + '}'); return; }
 
+    if (m.op === 'count') { ws.send('{"e":"count","n":' + onlineCount() + '}'); return; }
+
+    if (m.op === 'hi') {                                   // só para contar como online (sem sala)
+      const uid = clean(m.uid, 64);
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(uid)) { ws.close(1008, 'dados invalidos'); return; }
+      ws.uid = uid; ws.lobby = true; clearTimeout(joinTimer);
+      ws.send('{"e":"count","n":' + onlineCount() + '}');
+      scheduleCount();
+      return;
+    }
+
     if (m.op === 'join') {
       if (ws.room) return;
       const mid = clean(m.mid, 64), uid = clean(m.uid, 64);
@@ -88,6 +118,7 @@ wss.on('connection', (ws, req) => {
       room.clients.add(ws);
       clearTimeout(joinTimer);
       ws.send(JSON.stringify({ e: 'put', p: '/', d: room.state, snap: 1 }));
+      scheduleCount();
       return;
     }
 
